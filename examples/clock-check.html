@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>reel-kit clock check</title>
+<style>html,body{margin:0;background:#0b0f14}canvas{display:block}</style></head>
+<body><canvas id="c" width="960" height="540"></canvas>
+<script>
+// Three hands, each driven by a different clock. Captured with --timers, all three turn smoothly
+// at the same rate. Without it the setInterval hand jumps by however long each real frame took.
+const X = document.getElementById('c').getContext('2d');
+let rafA = 0, intA = 0, last = performance.now();
+const t0 = Date.now();
+function hand(cx, a, col, name) {
+  X.save(); X.translate(cx, 250); X.strokeStyle = '#223'; X.lineWidth = 3; X.beginPath(); X.arc(0, 0, 120, 0, 7); X.stroke();
+  X.rotate(a); X.strokeStyle = col; X.lineWidth = 14; X.lineCap = 'round'; X.beginPath(); X.moveTo(0, 0); X.lineTo(0, -110); X.stroke(); X.restore();
+  X.fillStyle = '#9fb6bd'; X.font = '22px monospace'; X.textAlign = 'center'; X.fillText(name, cx, 420);
+}
+function draw() {
+  X.fillStyle = '#0b0f14'; X.fillRect(0, 0, 960, 540);
+  hand(170, rafA, '#ff3a22', 'requestAnimationFrame');
+  hand(480, intA, '#3dffa8', 'setInterval 16 ms');
+  hand(790, (Date.now() - t0) / 1000 * Math.PI, '#ffc23a', 'Date.now');
+  X.fillStyle = '#e8f0f2'; X.font = '26px monospace'; X.textAlign = 'left';
+  X.fillText('t = ' + (performance.now() / 1000).toFixed(3) + ' s', 30, 500);
+}
+function frame(now) { rafA += (now - last) / 1000 * Math.PI; last = now; draw(); requestAnimationFrame(frame); }
+setInterval(() => { intA += 0.016 * Math.PI; }, 16);     // half a turn per second, if the timer keeps time
+setTimeout(() => { document.title = 'timeout fired'; }, 500);
+requestAnimationFrame(frame);
+</script></body></html>

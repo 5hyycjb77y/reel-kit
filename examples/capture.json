@@ -1,0 +1,18 @@
+{
+  "_about": "One clip called hero: 150 frames (5 s of page time at 30 fps) of the page's canvas while a drag turns it. Pass the page with --page, or set page here (a path relative to this file, an absolute path, or an http(s) URL). Every field is described in the README.",
+  "clips": [
+    {
+      "id": "hero",
+      "page": "PUT-YOUR-PAGE-HERE.html",
+      "sel": "canvas",
+      "loadWait": 3000,
+      "warm": 30,
+      "setup": [
+        { "wait": 1000 }
+      ],
+      "frames": 150,
+      "orbit": { "x": 0.35, "y": 0.5, "dx": 700, "dy": -60, "ease": "inout" },
+      "timers": false
+    }
+  ]
+}

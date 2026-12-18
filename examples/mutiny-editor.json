@@ -1,0 +1,16 @@
+{
+  "_about": "The MutinyBIM editor's 3D view, orbited by a left-drag with a slow zoom in. Start the editor demo first (in a MutinyBIM checkout: npm run demo, which serves the showcase model on port 3095), then: node tools/capture.mjs examples/mutiny-editor.json work/clips. Change the port if you used BIM_DEV_PORT.",
+  "clips": [
+    {
+      "id": "editor-orbit",
+      "page": "http://127.0.0.1:3095/m/showcase-demo?view=3d",
+      "sel": "canvas",
+      "loadWait": 8000,
+      "warm": 30,
+      "frames": 120,
+      "dsf": 1,
+      "orbit": { "x": 0.5, "y": 0.5, "dx": 500, "dy": 0, "f0": 2, "f1": 115 },
+      "wheel": [ { "f0": 2, "f1": 40, "dy": -6 } ]
+    }
+  ]
+}

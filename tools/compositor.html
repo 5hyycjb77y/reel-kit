@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>reel compositor</title>
+<style>html,body{margin:0;background:#000;overflow:hidden}canvas{display:block}</style></head>
+<body>
+<canvas id="c"></canvas>
+<svg width="0" height="0" style="position:absolute">
+  <filter id="fr" color-interpolation-filters="sRGB"><feColorMatrix type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0"/></filter>
+  <filter id="fg" color-interpolation-filters="sRGB"><feColorMatrix type="matrix" values="0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0"/></filter>
+  <filter id="fb" color-interpolation-filters="sRGB"><feColorMatrix type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0"/></filter>
+</svg>
+<script>
+// Draws output frame N of an edit (EDL). render.mjs calls setup(EDL) once, then renderFrame(n) per frame.
+let W = 1920, H = 1080, FPS = 30, EDL = null, FRAMES = '';
+const C = document.getElementById('c'), X = C.getContext('2d');
+const mk = (w = W, h = H) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+let BASE, BX, TMP, TX, VIG;                        // graded shot, scratch, vignette overlay
+const GRAIN = [];
+// seeded noise
+function rng(seed) { let s = seed >>> 0 || 1; return () => (s = (s * 1664525 + 1013904223) >>> 0) / 4294967296; }
+function buildOverlays() {
+  C.width = W; C.height = H;
+  BASE = mk(); BX = BASE.getContext('2d'); TMP = mk(); TX = TMP.getContext('2d');
+  GRAIN.length = 0;                                 // grain tiles at half size
+  for (let k = 0; k < 6; k++) { const gw = Math.ceil(W / 2), gh = Math.ceil(H / 2), g = mk(gw, gh), gx = g.getContext('2d'), d = gx.createImageData(gw, gh), r = rng(77 + k);
+    for (let i = 0; i < d.data.length; i += 4) { const v = 128 + (r() - .5) * 255; d.data[i] = d.data[i + 1] = d.data[i + 2] = v; d.data[i + 3] = 255; }
+    gx.putImageData(d, 0, 0); GRAIN.push(g); }
+  VIG = mk(); const VX = VIG.getContext('2d');      // vignette + scanlines
+  const m = Math.min(W, H);
+  const g = VX.createRadialGradient(W / 2, H / 2, m * .35, W / 2, H / 2, m * .95);
+  g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, 'rgba(0,0,0,.78)'); VX.fillStyle = g; VX.fillRect(0, 0, W, H);
+  VX.fillStyle = 'rgba(0,0,0,.10)'; for (let y = 0; y < H; y += 3) VX.fillRect(0, y, W, 1);
+}
+
+const GRADES = {
+  raw:   { f: 'contrast(1.28) saturate(1.08) brightness(0.93)', t: [['soft-light', '#ff6a2a', .14]] },
+  steel: { f: 'saturate(0.32) contrast(1.5) brightness(0.92)', t: [['color', '#24485c', .28], ['soft-light', '#ff5a1a', .12]] },
+  hot:   { f: 'grayscale(1) contrast(1.75) brightness(1.08)', t: [['multiply', '#ff2414', 1]] },
+  mono:  { f: 'grayscale(1) contrast(1.65) brightness(1.0)', t: [] },
+  white: { f: 'grayscale(1) contrast(1.4) brightness(1.75)', t: [] },
+  neg:   { f: 'invert(1) hue-rotate(180deg) contrast(1.55) saturate(1.7) brightness(1.08)', t: [['soft-light', '#ff5a1a', .12]] },
+  negHot:{ f: 'invert(1) grayscale(1) contrast(1.9) brightness(1.1)', t: [['multiply', '#ff2414', 1]] },
+};
+const cache = new Map();
+function img(src) {
+  if (cache.has(src)) return cache.get(src);
+  const p = new Promise((res, rej) => { const i = new Image(); i.onload = () => i.decode().then(() => res(i), () => res(i)); i.onerror = () => rej(new Error('load ' + src)); i.src = src; });
+  cache.set(src, p); if (cache.size > 90) cache.delete(cache.keys().next().value);
+  return p;
+}
+const ease = { lin: x => x, out: x => 1 - (1 - x) ** 3, in: x => x * x * x, inout: x => x < .5 ? 4 * x * x * x : 1 - (-2 * x + 2) ** 3 / 2 };
+const lerp = (a, b, x) => a + (b - a) * x;
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+
+function srcFrame(s, t) {
+  let lt = t - s.t0; if (s.stutter) lt = Math.floor(lt * s.stutter) / s.stutter;
+  const n = s.n; let k = Math.floor((s.in || 0) + lt * FPS * (s.speed || 1));
+  if (s.loop) k = ((k % n) + n) % n; else k = clamp(k, 0, n - 1);
+  if (s.reverse) k = n - 1 - k;
+  if (s.hold != null && lt >= s.hold) k = clamp(Math.floor((s.in || 0) + s.hold * FPS * (s.speed || 1)), 0, n - 1);
+  return k;
+}
+async function drawShot(s, t, fr) {
+  BX.save(); BX.fillStyle = '#000'; BX.fillRect(0, 0, W, H);
+  if (!s.clip) { BX.restore(); return; }
+  const k = srcFrame(s, t);
+  const im = await img(`${FRAMES}/${encodeURIComponent(s.clip)}/${String(k).padStart(4, '0')}.jpg`);
+  const sw = im.naturalWidth, sh = im.naturalHeight;
+  const u = clamp((t - s.t0) / Math.max(1e-3, s.t1 - s.t0)), e = (ease[s.ease || 'lin'])(u);
+  const fx = fxAt(t);
+  const z = lerp(s.z0 ?? 1, s.z1 ?? (s.z0 ?? 1), e) * (1 + fx.punch);
+  const cx = lerp(s.cx0 ?? .5, s.cx1 ?? (s.cx0 ?? .5), e), cy = lerp(s.cy0 ?? .5, s.cy1 ?? (s.cy0 ?? .5), e);
+  const sc = Math.max(W / sw, H / sh) * z;
+  const dw = sw * sc, dh = sh * sc;
+  let dx = W / 2 - cx * dw, dy = H / 2 - cy * dh;
+  dx = clamp(dx, W - dw, 0); dy = clamp(dy, H - dh, 0);
+  const r = rng(fr * 31 + 7); const sh_ = fx.shake;
+  dx += (r() - .5) * 2 * sh_; dy += (r() - .5) * 2 * sh_;
+  const G = GRADES[s.grade || 'raw'];
+  BX.filter = G.f; BX.drawImage(im, dx, dy, dw, dh); BX.filter = 'none';
+  for (const [op, col, a] of G.t) { BX.globalCompositeOperation = op; BX.globalAlpha = a; BX.fillStyle = col; BX.fillRect(0, 0, W, H); }
+  BX.globalCompositeOperation = 'source-over'; BX.globalAlpha = 1;
+  BX.restore();
+}
+// global fx envelope at time t: cuts give punch/rgb/shake automatically, plus explicit fx events
+function fxAt(t) {
+  let punch = 0, rgb = 0, shake = 0, flash = null;
+  for (const s of EDL.shots) {
+    if (s.nocut) continue;
+    const a = t - s.t0; if (a < 0 || a > .4) continue;
+    const big = s.big ? 1 : 0;
+    punch += (s.punch ?? .05 + .07 * big) * Math.exp(-a * 14);
+    rgb += (s.rgbHit ?? 10 + 18 * big) * Math.exp(-a * 18);
+    shake += (s.shakeHit ?? 6 + 22 * big) * Math.exp(-a * 10);
+  }
+  for (const e of EDL.fx) {
+    const a = t - e.t; if (a < 0 || a > (e.dur || .5)) continue;
+    const k = Math.exp(-a * (e.decay || 8));
+    if (e.kind === 'flash') { const al = (e.amt ?? 1) * k; if (!flash || al > flash.a) flash = { a: al, c: e.color || '#fff' }; }
+    if (e.kind === 'shake') shake += (e.amt || 20) * k;
+    if (e.kind === 'rgb') rgb += (e.amt || 20) * k;
+    if (e.kind === 'punch') punch += (e.amt || .1) * k;
+  }
+  for (const p of EDL.pulses || []) { const a = t - p; if (a < 0 || a > .3) continue; punch += .028 * Math.exp(-a * 16); rgb += 7 * Math.exp(-a * 20); shake += 5 * Math.exp(-a * 14); }
+  for (const e of EDL.sustain || []) if (t >= e.t0 && t < e.t1) { shake += e.shake || 0; rgb += e.rgb || 0; }
+  return { punch, rgb, shake, flash };
+}
+// whip smear: outgoing shot's last 2 frames and incoming shot's first ~4 frames streak sideways
+function whipAt(t) {
+  let best = 0;
+  for (const s of EDL.shots) { if (!s.whip) continue; const a = t - s.t0;
+    if (a >= 0 && a < .13) best = Math.abs(best) > 1 - a / .13 ? best : s.whip * (1 - a / .13) ** 1.6;
+    else if (a < 0 && a > -.07) best = Math.abs(best) > 1 + a / .07 ? best : -s.whip * (1 + a / .07); }
+  return best;
+}
+function whip(amt) {
+  if (Math.abs(amt) < .02) return;
+  const px = amt * 340, n = 8;
+  TX.clearRect(0, 0, W, H); TX.drawImage(BASE, 0, 0);
+  BX.fillStyle = '#000'; BX.fillRect(0, 0, W, H);
+  for (let i = 0; i < n; i++) { BX.globalAlpha = 1 / (i + 1); BX.drawImage(TMP, px * (i / (n - 1)) + px * .35, 0); }
+  BX.globalAlpha = 1;
+}
+function rgbSplit(px) {
+  if (px < .8) { X.drawImage(BASE, 0, 0); return; }
+  X.fillStyle = '#000'; X.fillRect(0, 0, W, H);
+  X.globalCompositeOperation = 'lighter';
+  X.filter = 'url(#fr)'; X.drawImage(BASE, -px, 0);
+  X.filter = 'url(#fg)'; X.drawImage(BASE, 0, px * .25);
+  X.filter = 'url(#fb)'; X.drawImage(BASE, px, 0);
+  X.filter = 'none'; X.globalCompositeOperation = 'source-over';
+}
+function glitch(fr, amt) {
+  if (amt <= 0) return;
+  TX.drawImage(C, 0, 0); const r = rng(fr * 97 + 3); const n = Math.floor(3 + amt * 10);
+  for (let i = 0; i < n; i++) { const y = r() * H, h = 6 + r() * 80 * amt, off = (r() - .5) * 220 * amt; X.drawImage(TMP, 0, y, W, h, off, y, W, h); }
+}
+// ---------- text ----------
+// Font stacks. Order: font files from fonts/ (passed in by render.mjs), the macOS faces the original reel used,
+// open faces if installed, then whatever the system has. EDL.fonts = 'open' skips the macOS faces.
+const STACK = {
+  slam: { mac: ['Avenir Next Condensed', 'DIN Condensed'], open: ['Oswald', 'Bebas Neue', 'Anton', 'League Gothic'], last: ['Impact', 'Arial Narrow', 'sans-serif'] },
+  din:  { mac: ['DIN Condensed', 'Avenir Next Condensed'], open: ['Bebas Neue', 'Oswald', 'Anton', 'League Gothic'], last: ['Impact', 'Arial Narrow', 'sans-serif'] },
+  hud:  { mac: ['Menlo'], open: ['JetBrains Mono', 'IBM Plex Mono', 'DejaVu Sans Mono', 'Consolas', 'Liberation Mono'], last: ['Courier New', 'monospace'] },
+};
+const WEIGHT = { slam: 900, din: 'bold', hud: 500 };
+const FONTS = {};
+const q = f => /^(serif|sans-serif|monospace|cursive|fantasy|system-ui)$/.test(f) ? f : `"${f}"`;
+function hasFont(f) {                              // true when the browser can draw with family f
+  if (/^(serif|sans-serif|monospace)$/.test(f)) return true;
+  const t = 'MUTINY moves 0123456789 WWiil', w = g => { X.font = `72px ${g}`; return X.measureText(t).width; };
+  return ['monospace', 'serif'].some(g => w(`${q(f)}, ${g}`) !== w(g));
+}
+const WNAMES = { thin: 100, hairline: 100, extralight: 200, ultralight: 200, light: 300, regular: 400, book: 400, normal: 400, medium: 500,
+  semibold: 600, demibold: 600, bold: 700, extrabold: 800, ultrabold: 800, black: 900, heavy: 900 };
+async function loadFontFiles(files) {             // files: [{family, url, role, style}] from render.mjs
+  const byFam = {};
+  for (const f of files) (byFam[f.family] ||= []).push(f);
+  const out = [];
+  for (const [fam, list] of Object.entries(byFam)) for (const f of list) {
+    const w = WNAMES[(f.style || '').toLowerCase().replace(/[^a-z]/g, '')];
+    const face = new FontFace(fam, `url("${f.url}")`, { weight: list.length > 1 && w ? String(w) : '100 900' });
+    try { await face.load(); document.fonts.add(face); out.push(f); } catch (e) { console.error('font failed', f.url, e.message); }
+  }
+  return out;
+}
+async function setupFonts(E) {
+  const loaded = await loadFontFiles(E.fontFiles || []);
+  const report = {};
+  for (const role of Object.keys(STACK)) {
+    const mine = [...new Set(loaded.filter(f => f.role === role || (role !== 'hud' && f.role === 'display')).map(f => f.family))];
+    const list = [...(E.fontStack?.[role] || []), ...mine, ...(E.fonts === 'open' ? [] : STACK[role].mac), ...STACK[role].open, ...STACK[role].last];
+    FONTS[role] = `${WEIGHT[role]} {s}px ` + list.map(q).join(', ');
+    report[role] = list.find(hasFont);
+  }
+  return report;
+}
+function font(kind, size) { return FONTS[kind].replace('{s}', size); }
+function spaced(txt, ls) { return ls ? [...txt].join(String.fromCharCode(8202).repeat(ls)) : txt; }
+function drawText(T, t, fr) {
+  const age = t - T.t0, out = T.t1 - t;
+  if (age < 0 || out <= 0) return;
+  const st = T.style || 'slam';
+  X.save();
+  X.textAlign = T.align || 'center'; X.textBaseline = 'middle';
+  const x = (T.x ?? .5) * W, y = (T.y ?? .5) * H;
+  if (st === 'slam' || st === 'logo' || st === 'din') {
+    const s = 1 + (T.pop ?? .45) * Math.exp(-age * 26);
+    const size = T.size || 230;
+    X.font = font(st === 'din' ? 'din' : 'slam', size);
+    if (X.letterSpacing !== undefined) X.letterSpacing = (T.ls ?? 2) + 'px';
+    X.translate(x, y); X.scale(s, s);
+    const r = rng(fr * 13 + 5); const jit = (T.jitter ?? 4) * Math.exp(-age * 6) + (T.jitterHold || 0);
+    const jx = (r() - .5) * jit, jy = (r() - .5) * jit;
+    const lines = T.text.split('\n'); const lh = size * (T.lh || .92);
+    const ca = Math.max(T.ca ?? 0, 16 * Math.exp(-age * 14));
+    lines.forEach((ln, i) => {
+      const yy = (i - (lines.length - 1) / 2) * lh + jy;
+      if (ca > .5) { X.globalCompositeOperation = 'lighter'; X.fillStyle = 'rgba(255,30,20,.9)'; X.fillText(ln, jx - ca, yy); X.fillStyle = 'rgba(20,200,255,.9)'; X.fillText(ln, jx + ca, yy); X.globalCompositeOperation = 'source-over'; }
+      if (T.stroke) { X.lineWidth = T.stroke; X.strokeStyle = T.strokeColor || '#000'; X.strokeText(ln, jx, yy); }
+      X.fillStyle = (T.colors && T.colors[i]) || T.color || '#fff'; X.fillText(ln, jx, yy);
+    });
+  } else if (st === 'type' || st === 'hud') {
+    const size = T.size || 34; X.font = font('hud', size);
+    const lines = T.text.split('\n'); const cps = T.cps || 40;
+    let budget = Math.floor(age * cps);
+    X.textAlign = T.align || 'left';
+    lines.forEach((ln, i) => {
+      const show = ln.slice(0, Math.max(0, budget)); budget -= ln.length;
+      const yy = y + i * size * 1.45;
+      X.fillStyle = (T.colors && T.colors[i]) || T.color || '#e8f0f2'; X.fillText(show, x, yy);
+      if (budget <= 0 && budget > -ln.length - 1 && (Math.floor(t * 4) % 2 === 0)) { const w = X.measureText(show).width; X.fillRect(x + w + 6, yy - size * .45, size * .55, size * .9); }
+    });
+  }
+  X.restore();
+}
+function drawLabel(s, t) {
+  if (!s.label) return;
+  const age = t - s.t0; if (age < .04) return;
+  X.save(); X.font = font('hud', 24); X.textBaseline = 'alphabetic';
+  if (X.letterSpacing !== undefined) X.letterSpacing = '3px';
+  const n = Math.min(s.label.length, Math.floor(age * 90));
+  const txt = s.label.slice(0, n);
+  X.fillStyle = 'rgba(0,0,0,.55)'; const w = X.measureText(s.label).width;
+  X.fillRect(56, H - 104, w + 70, 46);
+  X.fillStyle = s.labelColor || '#ff3a22'; X.fillRect(70, H - 90, 18, 18);
+  X.fillStyle = '#f2f5f5'; X.fillText(txt, 104, H - 72);
+  const chip = s.chip ?? s.verdict;                 // boxed word above the label; only claim what actually ran
+  if (chip) { X.font = font('din', 34); const vw = X.measureText(chip).width; const vc = s.chipColor || { CLEAR: '#3dffa8', BLOCKED: '#ff3a22', 'NOT PROVEN': '#ffc23a' }[chip] || '#fff';
+    X.strokeStyle = vc; X.lineWidth = 2; X.strokeRect(56, H - 160, vw + 34, 44); X.fillStyle = vc; X.fillText(chip, 73, H - 125); }
+  X.restore();
+}
+function drawChrome(t, fr) {
+  if (EDL.hud === false) return;
+  if (EDL.chrome && !EDL.chrome.some(([a, b]) => t >= a && t < b)) return;
+  X.save(); X.font = font('hud', 20); if (X.letterSpacing !== undefined) X.letterSpacing = '4px';
+  X.fillStyle = 'rgba(240,245,245,.72)';
+  X.textAlign = 'left'; X.fillText(EDL.hud?.left ?? 'MUTINY // REEL', 56, 62);
+  const tc = `T+${String(Math.floor(t / 60)).padStart(2, '0')}:${(t % 60).toFixed(2).padStart(5, '0')}`;
+  X.textAlign = 'right'; X.fillText(tc, W - 56, 62);
+  X.fillStyle = (Math.floor(t * 2) % 2) ? '#ff3a22' : 'rgba(255,58,34,.3)'; X.beginPath(); X.arc(W - 56 - X.measureText(tc).width - 22, 55, 7, 0, 7); X.fill();
+  X.restore();
+}
+window.renderFrame = async function (fr) {
+  const t = fr / FPS;
+  const s = EDL.shots.find(s => t >= s.t0 && t < s.t1) || { clip: null, t0: 0, t1: 1 };
+  await drawShot(s, t, fr);
+  whip(whipAt(t));
+  const fx = fxAt(t);
+  rgbSplit(fx.rgb + (s.rgb || 0));
+  glitch(fr, (s.glitch || 0) + (fx.rgb > 18 ? .35 : 0));
+  // grain + vignette
+  X.globalCompositeOperation = 'overlay'; X.globalAlpha = s.grain ?? .22; X.drawImage(GRAIN[fr % GRAIN.length], 0, 0, W, H);
+  X.globalCompositeOperation = 'source-over'; X.globalAlpha = 1; X.drawImage(VIG, 0, 0);
+  if (s.dim) { X.fillStyle = `rgba(0,0,0,${s.dim})`; X.fillRect(0, 0, W, H); }
+  drawLabel(s, t);
+  for (const T of EDL.texts) drawText(T, t, fr);
+  drawChrome(t, fr);
+  if (fx.flash) { X.globalAlpha = clamp(fx.flash.a); X.fillStyle = fx.flash.c; X.fillRect(0, 0, W, H); X.globalAlpha = 1; }
+  for (const b of EDL.blackouts || []) if (t >= b[0] && t < b[1]) { X.fillStyle = '#000'; X.fillRect(0, 0, W, H); for (const T of EDL.texts) if (T.overBlack) drawText(T, t, fr); }
+  return s.clip || 'black';
+};
+window.setup = async function (E) {
+  EDL = E; W = E.w || 1920; H = E.h || 1080; FPS = E.fps || 30; FRAMES = E.framesUrl || E.frames;
+  EDL.fx ||= []; EDL.texts ||= []; cache.clear();
+  buildOverlays();
+  return { size: [W, H], fps: FPS, fonts: await setupFonts(E) };
+};
+window.ready = true;
+</script></body></html>
